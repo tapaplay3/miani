@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod interrupt;
 mod modes;
 mod state;
 
@@ -8,10 +9,11 @@ use clap::Parser;
 use colored::*;
 use client::{LLMClient, Message};
 use config::Provider;
+use interrupt::Interrupt;
 use std::io::{self, Write};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,7 +39,8 @@ struct Args {
     endpoint: Option<String>,
 }
 
-#[tokio::main]
+// A single-threaded runtime is enough (one request at a time) and starts faster.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -57,8 +60,8 @@ async fn main() -> Result<()> {
     let client = LLMClient::new(provider, endpoint.clone(), model.clone());
 
     // Setup Ctrl+C handler
-    let interrupt_flag = Arc::new(AtomicBool::new(false));
-    let interrupt_flag_clone = interrupt_flag.clone();
+    let interrupt = Arc::new(Interrupt::new());
+    let interrupt_clone = interrupt.clone();
     let last_interrupt_time = Arc::new(AtomicU64::new(0));
     let last_interrupt_time_clone = last_interrupt_time.clone();
 
@@ -75,9 +78,9 @@ async fn main() -> Result<()> {
             std::process::exit(0);
         }
 
-        // Single Ctrl+C = interrupt current response silently
+        // Single Ctrl+C = interrupt the current response right away
         last_interrupt_time_clone.store(now, Ordering::SeqCst);
-        interrupt_flag_clone.store(true, Ordering::SeqCst);
+        interrupt_clone.trigger();
     })?;
 
     // Display ASCII art banner
@@ -92,29 +95,32 @@ async fn main() -> Result<()> {
     println!("{}", "  Minimalist CLI Agent for Local LLMs".dimmed());
     println!();
 
-    // Check provider connection
+    // Check the provider and fetch the loaded model with a single request
     println!("{}", format!("Checking connection to {}...", client.get_provider_name()).cyan());
     println!("{}", format!("  Endpoint: {}", endpoint).dimmed());
-    if !client.check_connection().await? {
-        eprintln!(
-            "{} {}",
-            "✗".red().bold(),
-            format!("Cannot connect to {}. {}", client.get_provider_name(), client.get_setup_hint()).red()
-        );
-        std::process::exit(1);
-    }
 
-    println!("{}", format!("✓ Connected to {}", client.get_provider_name()).green());
-
-    // Get and display loaded model
-    match client.get_loaded_model().await {
+    let display_model = match client.get_loaded_model().await {
         Ok(model_name) => {
+            println!("{}", format!("✓ Connected to {}", client.get_provider_name()).green());
             println!("{} {}", "Loaded model:".cyan(), model_name.yellow().bold());
+            model_name
         }
-        Err(_) => {
-            println!("{} {}", "Model:".cyan(), "unknown".yellow());
+        Err(e) => {
+            eprintln!(
+                "{} {}",
+                "✗".red().bold(),
+                format!(
+                    "Cannot connect to {}. {}\n  Details: {}",
+                    client.get_provider_name(),
+                    client.get_setup_hint(),
+                    e
+                ).red()
+            );
+            std::process::exit(1);
         }
-    }
+    };
+    // Pre-compute the coloured label once instead of on every turn.
+    let assistant_label = format!("{}:", display_model).blue().bold().to_string();
 
     println!();
     println!("{}", "CLI Agent ready.".cyan());
@@ -153,14 +159,20 @@ async fn main() -> Result<()> {
         Vec::new()
     };
 
+    let prompt_label = ">".green().bold().to_string();
+
     loop {
         // Display prompt
-        print!("{} ", ">".green().bold());
+        print!("{} ", prompt_label);
         io::stdout().flush()?;
 
         // Read user input
         let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
+        if io::stdin().read_line(&mut input)? == 0 {
+            // EOF (e.g. stdin was piped and closed) — exit instead of spinning.
+            println!();
+            break;
+        }
         let input = input.trim();
 
         // Handle commands
@@ -169,15 +181,13 @@ async fn main() -> Result<()> {
         }
 
         // Bash command mode
-        if input.starts_with('!') {
-            let bash_cmd = &input[1..].trim();
-            execute_bash_command(bash_cmd)?;
+        if let Some(cmd) = input.strip_prefix('!') {
+            execute_bash_command(cmd.trim())?;
             continue;
         }
 
         // Tool modes (like Claude Code)
-        if input.starts_with('@') {
-            let rest = &input[1..];
+        if let Some(rest) = input.strip_prefix('@') {
             let parts: Vec<&str> = rest.splitn(2, ' ').collect();
             let mode = parts[0];
             let args = parts.get(1).unwrap_or(&"");
@@ -199,7 +209,7 @@ async fn main() -> Result<()> {
         if input == "/exit" || input == "/quit" {
             // Save conversation state before exit
             let save_state = state::ConversationState {
-                messages: conversation.clone(),
+                messages: std::mem::take(&mut conversation),
                 model: model.clone(),
                 provider: Some(provider.to_string()),
                 timestamp: SystemTime::now()
@@ -278,27 +288,28 @@ async fn main() -> Result<()> {
             content: input.to_string(),
         });
 
-        // Reset interrupt flag before streaming
-        interrupt_flag.store(false, Ordering::SeqCst);
+        // Reset interrupt signal before streaming
+        interrupt.reset();
 
-        // Stream response from LM Studio
-        print!("{} ", "AI:".blue().bold());
-        io::stdout().flush()?;
+        // Stream response. Hold the stdout lock for the whole stream so each
+        // token is written without re-locking or re-allocating.
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
 
-        let interrupt_check = interrupt_flag.clone();
-        match client
-            .chat_stream(conversation.clone(), |chunk| {
-                // Check if interrupted
-                if interrupt_check.load(Ordering::SeqCst) {
-                    return;
-                }
-                print!("{}", chunk);
-                io::stdout().flush().ok();
+        write!(out, "{} ", assistant_label)?;
+        out.flush()?;
+
+        let result = client
+            .chat_stream(&conversation, &interrupt, |chunk| {
+                let _ = out.write_all(chunk.as_bytes());
+                let _ = out.flush();
             })
-            .await
-        {
+            .await;
+        drop(out);
+
+        match result {
             Ok(response) => {
-                if interrupt_flag.load(Ordering::SeqCst) {
+                if interrupt.is_set() {
                     println!();
                     println!("{}", "[Response interrupted]".yellow());
                     println!();
